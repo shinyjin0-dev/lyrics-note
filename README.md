@@ -39,4 +39,3 @@
 
 - `index.html` — 앱 본체 (한 파일)
 - `manifest.json`, `sw.js`, `icon.svg`, `icon-192.png`, `icon-512.png`, `icon-maskable-512.png`, `apple-touch-icon.png` — PWA 설치·오프라인용
-- `previews/` — 모바일 미리보기 스크린샷
