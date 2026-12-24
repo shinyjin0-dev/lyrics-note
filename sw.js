@@ -5,7 +5,7 @@
 'use strict';
 
 var CACHE_PREFIX = 'lyrics-note-';
-var CACHE_VERSION = 'v2';
+var CACHE_VERSION = 'v3';
 var CACHE_NAME = CACHE_PREFIX + CACHE_VERSION;
 
 var INDEX_URL = new URL('./index.html', self.location).href;

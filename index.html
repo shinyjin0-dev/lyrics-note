@@ -16,6 +16,9 @@
 <link rel="apple-touch-icon" href="./apple-touch-icon.png">
 <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
+<!-- ☁️ 기기 간 동기화 (Firestore) — defer: 페이지 렌더를 막지 않고, 실패해도 앱은 로컬만으로 동작 -->
+<script defer src="https://www.gstatic.com/firebasejs/10.12.5/firebase-app-compat.js"></script>
+<script defer src="https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore-compat.js"></script>
 <style>
   :root {
     --ground: #F6F7F9;
@@ -990,6 +993,86 @@
     text-overflow: ellipsis;
   }
 
+  /* ☁️ Sync status badge (header) */
+  .brand-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px 8px;
+  }
+  .sync-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    margin-top: 2px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    line-height: 1.35;
+    letter-spacing: -0.01em;
+    white-space: nowrap;
+    background: var(--fill);
+    color: var(--quiet);
+    user-select: none;
+    transition: background 160ms ease-out, color 160ms ease-out;
+  }
+  .sync-badge[data-status="synced"] { background: var(--green-soft); color: var(--green); }
+  .sync-badge[data-status="saving"],
+  .sync-badge[data-status="connecting"] { background: var(--amber-soft); color: var(--amber); }
+  .sync-badge[data-status="offline"] { background: var(--fill); color: var(--quiet); }
+  .sync-badge[data-status="error"] { background: var(--accent-soft); color: var(--accent); }
+
+  /* ☁️ Sync warning banner — only when conflict / shrink guard / error */
+  .sync-warn-banner {
+    display: none;
+    position: fixed;
+    left: 0;
+    right: 0;
+    top: 0;
+    z-index: 140;
+    align-items: flex-start;
+    gap: 9px;
+    padding: calc(11px + env(safe-area-inset-top)) 14px 11px;
+    background: #C0392B;
+    color: #fff;
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1.5;
+    box-shadow: 0 8px 22px rgba(120, 20, 10, 0.32);
+  }
+  .sync-warn-banner.show { display: flex; }
+  .sync-warn-banner .swb-msg { flex: 1; min-width: 0; word-break: keep-all; }
+  .sync-warn-banner .swb-act {
+    display: inline-block;
+    border: 0;
+    background: #fff;
+    color: #C0392B;
+    font-family: inherit;
+    font-weight: 700;
+    border-radius: 10px;
+    min-height: 30px;
+    padding: 3px 10px;
+    margin: 4px 4px 0 0;
+    font-size: 12.5px;
+    cursor: pointer;
+  }
+  .sync-warn-banner .swb-close {
+    flex: 0 0 auto;
+    border: 0;
+    background: rgba(255, 255, 255, 0.24);
+    color: #fff;
+    font-weight: 700;
+    border-radius: 10px;
+    min-width: 36px;
+    min-height: 32px;
+    padding: 4px 9px;
+    font-size: 13px;
+    cursor: pointer;
+  }
+  .sync-warn-banner.warn-soft { background: #A8630D; }
+  .sync-warn-banner.warn-soft .swb-act { color: #A8630D; }
+
   .hidden { display: none !important; }
 </style>
 </head>
@@ -1013,7 +1096,10 @@
       <img src="./icon.svg" alt="">
       <div>
         <h1>노래 가사 노트</h1>
-        <p id="headerSub">유튜브 영상 · 영어 가사 · 한글 번역</p>
+        <div class="brand-meta">
+          <p id="headerSub">유튜브 영상 · 영어 가사 · 한글 번역</p>
+          <span id="syncBadge" class="sync-badge" data-sync-role="badge" data-status="connecting" role="status" aria-live="polite" title="기기 동기화에 연결하는 중이에요">☁️ 연결 중…</span>
+        </div>
       </div>
     </div>
     <button type="button" class="btn btn-key" id="addSongBtn">
@@ -1162,6 +1248,8 @@
     <div id="customCatList" style="display:flex; flex-direction:column; gap:6px; margin-top:4px;"></div>
   </div>
 </div>
+
+<div class="sync-warn-banner" id="syncWarnBar" role="alert" aria-live="assertive"></div>
 
 <div id="toast" class="toast hidden"></div>
 
@@ -1663,9 +1751,11 @@
   };
   const safeSet = (k, v) => {
     try { localStorage.setItem(k, v); } catch {}
+    try { noteLocalKeyChange(k); } catch {}
   };
   const safeRemove = (k) => {
     try { localStorage.removeItem(k); } catch {}
+    try { noteLocalKeyChange(k); } catch {}
   };
 
   function getAllKeys() {
@@ -1815,6 +1905,773 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => elToast.classList.add('hidden'), 2200);
   }
+
+  /* ---------- ☁️ 기기 간 동기화 (Firestore planners/lyrics-note-main) ----------
+     - localStorage 저장은 늘 먼저·즉시 (오프라인에서도 100% 동작). 온라인일 때만 600ms 디바운스로 업로드.
+     - 서버 문서를 먼저 읽는 runTransaction으로 «다른 기기의 최신 데이터 덮어쓰기»와 «노래 대량 감소»를 막아요.
+     - onSnapshot으로 다른 기기 변경을 실시간 반영하되, 이 기기에 업로드 대기 중인 변경이 있으면 덮지 않아요. */
+  const SYNC_COLLECTION = 'planners';
+  const SYNC_DOC_ID = 'lyrics-note-main';
+  const SYNC_CLIENT_ID = 'c_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+  const SYNC_META_KEY = 'lyrics-note-sync-v1';
+  const SYNC_BACKUP_KEY = 'lyrics-note-sync-backup';
+  const SYNC_DEBOUNCE_MS = 600;
+  const SYNC_WARN_LIMIT = 800 * 1024;
+  const SYNC_CONFLICT_MSG = '다른 기기에 더 최신 데이터가 있어요. 덮어쓰기를 막았어요! 이 기기에서 바꾼 내용은 따로 보관해 뒀어요.';
+  const firebaseConfig = {
+    apiKey: "AIzaSyBi2HPZSfeuAkdOMlDoYUrE_TPDrjclKp8",
+    authDomain: "seowoo-planner.firebaseapp.com",
+    projectId: "seowoo-planner",
+    storageBucket: "seowoo-planner.firebasestorage.app",
+    messagingSenderId: "798203018969",
+    appId: "1:798203018969:web:6355b5225b86d7fc4548c8"
+  };
+
+  const SYNC_FIELDS = [
+    { key: KEY_PREFIX_FAV, field: 'fav' },
+    { key: KEY_PREFIX_LINK, field: 'link' },
+    { key: KEY_PREFIX_SONG, field: 'song' },
+    { key: KEY_PREFIX_DEL, field: 'del' },
+    { key: KEY_PREFIX_CAT, field: 'cat' }
+  ];
+  const SYNC_DATA_PREFIXES = SYNC_FIELDS.map((f) => f.key);
+
+  let isApplyingRemote = false;
+  const syncState = {
+    initialized: false,
+    status: 'connecting',            /* connecting | synced | saving | offline | error */
+    detail: '',
+    docRef: null,
+    unsub: null,
+    writeTimer: null,
+    retryTimer: null,
+    pushing: false,
+    pushAgain: false,
+    dirtyLocal: false,               /* 이 기기에 아직 서버에 못 올린 변경이 있는지 (meta에 저장돼 새로고침 후에도 유지) */
+    rev: 0,
+    savedRev: 0,
+    docBytes: 0,
+    failed: false,
+    lastFailCode: '',
+    warnText: '',
+    firstSnapshotSeen: false,
+    lastSeenServerUpdatedAt: 0,      /* 이 기기의 로컬 상태가 기준으로 삼은 서버 updatedAt */
+    syncedOnce: false,               /* 이 기기에서 동기화를 한 번이라도 마쳤는지 (첫 연결 마이그레이션 판단용) */
+    allowShrinkOnce: false,          /* 사용자가 직접 삭제했을 때만 다음 저장 1회 대량 감소 허용 */
+    conflictBlocked: false,          /* 최신 서버 데이터와 충돌하거나 대량 감소라 쓰기를 막은 상태 */
+    lastConflict: null,
+    lastServerData: null,
+    pendingRemoteRender: false,
+    blurBound: false
+  };
+
+  function loadSyncMeta() {
+    try {
+      const raw = localStorage.getItem(SYNC_META_KEY);
+      if (!raw) return {};
+      const o = JSON.parse(raw);
+      return (o && typeof o === 'object') ? o : {};
+    } catch { return {}; }
+  }
+  function persistSyncMeta() {
+    try {
+      localStorage.setItem(SYNC_META_KEY, JSON.stringify({
+        lastSeenServerUpdatedAt: Number(syncState.lastSeenServerUpdatedAt) || 0,
+        syncedOnce: !!syncState.syncedOnce,
+        dirty: !!syncState.dirtyLocal
+      }));
+    } catch {}
+  }
+  (function initSyncMetaFromStorage() {
+    const m = loadSyncMeta();
+    syncState.lastSeenServerUpdatedAt = Number(m.lastSeenServerUpdatedAt) || 0;
+    syncState.syncedOnce = !!m.syncedOnce;
+    syncState.dirtyLocal = !!m.dirty;
+  })();
+
+  function isLyricsDataKey(k) {
+    if (typeof k !== 'string') return false;
+    for (const p of SYNC_DATA_PREFIXES) if (k.startsWith(p)) return true;
+    return false;
+  }
+  function emptySyncState() {
+    return { v: 1, fav: {}, link: {}, song: {}, del: {}, cat: {} };
+  }
+  function snapshotLocalState() {
+    const out = emptySyncState();
+    for (const k of getAllKeys()) {
+      if (!isLyricsDataKey(k)) continue;
+      const val = safeGet(k);
+      if (val === null) continue;
+      for (const f of SYNC_FIELDS) {
+        if (k.startsWith(f.key)) {
+          const id = k.slice(f.key.length);
+          if (id) out[f.field][id] = val;
+          break;
+        }
+      }
+    }
+    return out;
+  }
+  function normalizeRemoteState(raw) {
+    const out = emptySyncState();
+    if (!raw || typeof raw !== 'object') return out;
+    for (const f of SYNC_FIELDS) {
+      const src = raw[f.field];
+      if (!src || typeof src !== 'object' || Array.isArray(src)) continue;
+      for (const id of Object.keys(src)) {
+        const v = src[id];
+        if (typeof v === 'string' && id) out[f.field][id] = v;
+      }
+    }
+    return out;
+  }
+  function isStateEmpty(st) {
+    if (!st || typeof st !== 'object') return true;
+    for (const f of SYNC_FIELDS) {
+      const m = st[f.field];
+      if (m && typeof m === 'object' && Object.keys(m).length > 0) return false;
+    }
+    return true;
+  }
+  function canonicalState(st) {
+    const n = normalizeRemoteState(st);
+    const o = {};
+    for (const f of SYNC_FIELDS) {
+      const keys = Object.keys(n[f.field]).sort();
+      const m = {};
+      for (const k of keys) m[k] = n[f.field][k];
+      o[f.field] = m;
+    }
+    return JSON.stringify(o);
+  }
+  function statesEqual(a, b) {
+    return canonicalState(a) === canonicalState(b);
+  }
+  function mergeStates(remoteState, localState) {
+    /* 서버 데이터를 기준으로 하고, 이 기기에만 있던 항목만 덧붙여요 (같은 항목은 서버 최신 우선) */
+    const merged = normalizeRemoteState(remoteState);
+    const local = normalizeRemoteState(localState);
+    for (const f of SYNC_FIELDS) {
+      for (const id of Object.keys(local[f.field])) {
+        if (!(id in merged[f.field])) merged[f.field][id] = local[f.field][id];
+      }
+    }
+    return merged;
+  }
+  function stateSongCount(st) {
+    const n = normalizeRemoteState(st);
+    const map = {};
+    for (const d of DEFAULT_SONGS) if (n.del[d.id] !== '1') map[d.id] = true;
+    for (const id of Object.keys(n.song)) if (n.del[id] !== '1') map[id] = true;
+    return Object.keys(map).length;
+  }
+  function shrinkGuardReason(serverState, newState) {
+    if (!serverState || !newState) return '';
+    const s = stateSongCount(serverState);
+    const n = stateSongCount(newState);
+    if (s >= 5 && n === 0) return '노래 ' + s + '곡 → 0곡';
+    if (s >= 10 && n <= Math.floor(s * 0.5)) return '노래 ' + s + '곡 → ' + n + '곡 (절반 이하)';
+    const sCat = Object.keys(normalizeRemoteState(serverState).cat).length;
+    const nCat = Object.keys(normalizeRemoteState(newState).cat).length;
+    if (sCat >= 3 && nCat === 0) return '직접 추가한 카테고리 ' + sCat + '개 → 0개';
+    return '';
+  }
+  function payloadByteSize(obj) {
+    try {
+      const s = JSON.stringify(obj);
+      if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(s).length;
+      return s.length;
+    } catch { return 0; }
+  }
+  function syncSizeLabel(bytes) {
+    const b = (typeof bytes === 'number') ? bytes : (syncState.docBytes || 0);
+    if (!b) return '';
+    if (b >= 1024 * 1024) return (b / (1024 * 1024)).toFixed(2) + ' MB';
+    return Math.max(1, Math.round(b / 1024)) + ' KB';
+  }
+
+  const elSyncBadge = document.getElementById('syncBadge');
+  const elSyncWarn = document.getElementById('syncWarnBar');
+
+  function syncLabel() {
+    if (syncState.status === 'synced') return '☁️ 동기화됨';
+    if (syncState.status === 'saving') return '🔄 저장 중…';
+    if (syncState.status === 'connecting') return '☁️ 연결 중…';
+    if (syncState.status === 'error') {
+      if (syncState.detail === 'write-blocked') return '⚠️ 충돌';
+      if (syncState.failed) return '⚠️ 저장 실패';
+      return '⚠️ 동기화 오류';
+    }
+    return '📡 오프라인';
+  }
+  function syncTitle() {
+    if (syncState.status === 'synced') return '폰·태블릿·PC가 같은 가사 노트를 실시간으로 함께 저장해요';
+    if (syncState.status === 'saving') return '변경 내용을 클라우드에 저장하고 있어요';
+    if (syncState.status === 'connecting') return '기기 동기화에 연결하는 중이에요';
+    if (syncState.status === 'error') {
+      if (syncState.detail === 'write-blocked') return '다른 기기에 더 최신 데이터가 있거나 노래가 갑자기 많이 줄어드는 변경이라 덮어쓰기를 막았어요. 위 배너의 [☁️ 최신 데이터 불러오기]를 눌러 주세요.';
+      if (syncState.failed) return '클라우드 저장에 실패했어요 (' + (syncState.lastFailCode || 'error') + '). 변경 내용은 이 기기에 저장돼 있어요.';
+      if (syncState.detail === 'permission-denied') return 'Firestore 보안 규칙에서 읽기/쓰기가 막혀 있어요. 변경 내용은 이 기기에만 저장돼 있어요.';
+      return '동기화에 문제가 있어 이 기기에만 저장하고 있어요.';
+    }
+    return '인터넷에 연결되지 않아 이 기기에만 저장하고 있어요. 연결되면 자동으로 동기화돼요.';
+  }
+  function refreshSyncBadges() {
+    if (!elSyncBadge) return;
+    elSyncBadge.textContent = syncLabel();
+    elSyncBadge.setAttribute('data-status', syncState.status);
+    elSyncBadge.setAttribute('title', syncTitle());
+  }
+  function setSyncStatus(status, detail) {
+    syncState.status = status;
+    if (typeof detail === 'string') syncState.detail = detail;
+    else if (status !== 'error') syncState.detail = '';
+    refreshSyncBadges();
+  }
+  function showSyncWarn(msg, kind, action) {
+    syncState.warnText = String(msg || '');
+    if (!elSyncWarn) return;
+    elSyncWarn.className = 'sync-warn-banner show' + (kind === 'warn-soft' ? ' warn-soft' : '');
+    const actBtn = (action === 'reload-latest')
+      ? ' <button type="button" class="swb-act" data-act="sync-load-latest">☁️ 최신 데이터 불러오기</button>'
+      : '';
+    elSyncWarn.innerHTML = '<span class="swb-ico" aria-hidden="true">⚠️</span><span class="swb-msg">' + escapeHtml(syncState.warnText) + actBtn + '</span><button type="button" class="swb-close" data-act="sync-warn-close" aria-label="경고 닫기">✕</button>';
+  }
+  function hideSyncWarn() {
+    syncState.warnText = '';
+    if (!elSyncWarn) return;
+    elSyncWarn.className = 'sync-warn-banner';
+    elSyncWarn.innerHTML = '';
+  }
+  function cloudErrorCode(err) {
+    if (!err) return '';
+    return String(err.code || err.message || err);
+  }
+  function isTransientCloudCode(code) {
+    return /unavailable|offline|network|deadline-exceeded|disconnected|failed to get document/i.test(String(code || ''));
+  }
+  function handleCloudError(err) {
+    const code = cloudErrorCode(err);
+    syncState.lastFailCode = code;
+    if (/permission-denied/i.test(code)) { syncState.failed = true; setSyncStatus('error', 'permission-denied'); }
+    else if (isTransientCloudCode(code)) setSyncStatus('offline', code);
+    else setSyncStatus('error', code);
+    if (!isTransientCloudCode(code)) {
+      syncState.failed = true;
+      const shortCode = code.split(':')[0].slice(0, 48);
+      showSyncWarn('☁️ 클라우드 저장에 실패했어요 (' + shortCode + '). 이 기기의 변경 내용은 그대로 보관 중이에요.', 'error');
+    }
+    refreshSyncBadges();
+  }
+  function blockCloudWrite(kind, reason, info) {
+    info = info || {};
+    syncState.conflictBlocked = true;
+    syncState.dirtyLocal = true; /* 이 기기 변경은 지우지 않고 보관하되 클라우드에는 올리지 않아요 */
+    syncState.lastConflict = {
+      kind: kind,
+      reason: String(reason || ''),
+      serverUpdatedAt: Number(info.serverUpdatedAt) || 0,
+      localUpdatedAt: Number(info.localUpdatedAt) || 0,
+      at: Date.now()
+    };
+    /* 이 기기에서 바꾼 내용을 잃지 않도록 따로 보관해 둬요 */
+    try {
+      localStorage.setItem(SYNC_BACKUP_KEY, JSON.stringify({ at: Date.now(), reason: String(reason || ''), state: snapshotLocalState() }));
+    } catch {}
+    setSyncStatus('error', 'write-blocked');
+    const msg = (kind === 'conflict')
+      ? SYNC_CONFLICT_MSG
+      : '노래가 갑자기 많이 줄어드는 변경이라 덮어쓰기를 막았어요! (' + reason + ') 실수로 지워진 게 아니라면 [☁️ 최신 데이터 불러오기]로 서버 기록을 확인해 주세요.';
+    syncState.lastConflict.msg = msg;
+    showSyncWarn(msg, 'error', 'reload-latest');
+    showToast(kind === 'conflict' ? '다른 기기에 더 최신 데이터가 있어요 — 덮어쓰기를 막았어요' : '노래가 갑자기 줄어드는 변경이라 덮어쓰기를 막았어요');
+    persistSyncMeta();
+  }
+  /* 서버 문서를 읽은 뒤 쓰기 가능 여부를 판단해요 — 트랜잭션 안·get 대체 경로 공용 */
+  function decideCloudWrite(serverSnap, lastSeen, localState, allowShrink) {
+    const serverData = (serverSnap && serverSnap.exists) ? (serverSnap.data() || {}) : null;
+    const serverUpdatedAt = serverData ? (Number(serverData.updatedAt) || 0) : 0;
+    /* 1) 낙관적 동시성: 내가 모르는 더 최신 서버 변경이 있으면 쓰기를 막아요 */
+    if (serverData && serverUpdatedAt > lastSeen) {
+      return { blocked: 'conflict', reason: '다른 기기에 더 최신 데이터가 있어요 (서버 updatedAt ' + serverUpdatedAt + ' > 이 기기 기준 ' + lastSeen + ')', serverUpdatedAt: serverUpdatedAt };
+    }
+    const payload = { state: localState, updatedAt: Math.max(Date.now(), serverUpdatedAt + 1), clientId: SYNC_CLIENT_ID };
+    /* 2) 대량 감소 가드: 직접 삭제(allowShrinkOnce)가 아니면 노래·카테고리가 갑자기 줄어드는 쓰기를 막아요 */
+    if (serverData && serverData.state && !allowShrink) {
+      const why = shrinkGuardReason(serverData.state, localState);
+      if (why) return { blocked: 'shrink', reason: why, serverUpdatedAt: serverUpdatedAt };
+    }
+    return { payload: payload, serverUpdatedAt: serverUpdatedAt };
+  }
+  function pushStateToCloud() {
+    if (isApplyingRemote || !syncState.docRef) return Promise.resolve(false);
+    if (syncState.pushing) { syncState.pushAgain = true; return Promise.resolve(false); }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      syncState.dirtyLocal = true; persistSyncMeta(); setSyncStatus('offline'); return Promise.resolve(false);
+    }
+    const sentRev = syncState.rev;
+    const docRef = syncState.docRef;
+    const lastSeen = Number(syncState.lastSeenServerUpdatedAt) || 0;
+    const allowShrink = !!syncState.allowShrinkOnce;
+    const localState = snapshotLocalState();
+    let db = null;
+    try { db = (typeof firebase !== 'undefined' && firebase.firestore) ? firebase.firestore() : null; } catch { db = null; }
+
+    syncState.pushing = true;
+
+    function afterPush() {
+      syncState.pushing = false;
+      if (syncState.pushAgain) {
+        syncState.pushAgain = false;
+        if (syncState.dirtyLocal && !syncState.conflictBlocked && syncState.status !== 'offline' && syncState.status !== 'error') {
+          setTimeout(() => { pushStateToCloud(); }, 0);
+        }
+      }
+    }
+    function doneSuccess(dec) {
+      const payload = dec.payload;
+      const bytes = payloadByteSize(payload);
+      syncState.lastSeenServerUpdatedAt = payload.updatedAt;
+      syncState.syncedOnce = true;
+      syncState.firstSnapshotSeen = true;
+      syncState.allowShrinkOnce = false;
+      syncState.conflictBlocked = false;
+      syncState.lastConflict = null;
+      syncState.docBytes = bytes;
+      syncState.savedRev = sentRev;
+      if (syncState.rev === sentRev) syncState.dirtyLocal = false; /* 그 사이 새 로컬 변경이 있으면 dirty 유지 */
+      syncState.failed = false;
+      syncState.lastFailCode = '';
+      persistSyncMeta();
+      hideSyncWarn();
+      if (!syncState.writeTimer && syncState.status !== 'offline') setSyncStatus('synced');
+      if (bytes > SYNC_WARN_LIMIT) {
+        showSyncWarn('클라우드 문서가 ' + syncSizeLabel(bytes) + '로 커졌어요 (Firestore 한도 1,024 KB). 앞으로 저장이 실패할 수 있어요.', 'warn-soft');
+      }
+      refreshSyncBadges();
+      afterPush();
+      return true;
+    }
+    function doneBlocked(dec) {
+      blockCloudWrite(dec.blocked, dec.reason, { serverUpdatedAt: dec.serverUpdatedAt, localUpdatedAt: lastSeen });
+      refreshSyncBadges();
+      afterPush();
+      return false;
+    }
+    function doneError(err) {
+      if (syncState.rev === sentRev) syncState.dirtyLocal = true; /* 실패한 변경은 절대 풀지 않아요 */
+      persistSyncMeta();
+      handleCloudError(err);
+      afterPush();
+      return false;
+    }
+
+    let run = null;
+    try {
+      if (db && typeof db.runTransaction === 'function') {
+        /* 트랜잭션으로 서버 문서를 먼저 읽고 updatedAt·대량 감소를 비교한 뒤에만 써요 */
+        run = db.runTransaction((tx) => tx.get(docRef).then((snap) => {
+          const dec = decideCloudWrite(snap, lastSeen, localState, allowShrink);
+          if (dec.blocked) return dec;
+          tx.set(docRef, dec.payload);
+          return dec;
+        }));
+      } else if (docRef && typeof docRef.get === 'function') {
+        /* mock/호환 환경: runTransaction이 없으면 docRef.get()으로 먼저 비교 */
+        run = docRef.get().then((snap) => {
+          const dec = decideCloudWrite(snap, lastSeen, localState, allowShrink);
+          if (dec.blocked) return dec;
+          return docRef.set(dec.payload).then(() => dec);
+        });
+      } else {
+        syncState.pushing = false;
+        return Promise.resolve(false);
+      }
+    } catch (e) { syncState.pushing = false; doneError(e); return Promise.resolve(false); }
+    return Promise.resolve(run).then((dec) => {
+      if (dec && dec.blocked) return doneBlocked(dec);
+      return doneSuccess(dec);
+    }, doneError);
+  }
+  /* [☁️ 최신 데이터 불러오기] — 서버의 최신 문서를 받아와 충돌 상태를 풀어요 */
+  function syncReloadLatest() {
+    function applyData(data) {
+      if (!data || !data.state) { showToast('☁️ 서버에 저장된 데이터가 아직 없어요'); return false; }
+      const serverUpdatedAt = Number(data.updatedAt) || 0;
+      applyRemoteState(data.state);
+      syncState.lastSeenServerUpdatedAt = serverUpdatedAt;
+      syncState.syncedOnce = true;
+      syncState.conflictBlocked = false;
+      syncState.lastConflict = null;
+      syncState.allowShrinkOnce = false;
+      syncState.dirtyLocal = false;
+      syncState.failed = false;
+      syncState.lastFailCode = '';
+      persistSyncMeta();
+      hideSyncWarn();
+      setSyncStatus('synced');
+      showToast('☁️ 최신 데이터를 불러왔어요');
+      return true;
+    }
+    const docRef = syncState.docRef;
+    if (!docRef) {
+      if (syncState.lastServerData) return Promise.resolve(applyData(syncState.lastServerData));
+      showToast('☁️ 아직 연결 중이에요. 잠시 후 다시 눌러 주세요');
+      return Promise.resolve(false);
+    }
+    let getP = null;
+    try {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) getP = docRef.get();
+      else getP = docRef.get({ source: 'server' }).catch(() => docRef.get());
+    } catch { getP = docRef.get(); }
+    return Promise.resolve(getP).then((snap) => {
+      if (!snap || !snap.exists) { showToast('☁️ 서버에 저장된 데이터가 아직 없어요'); return false; }
+      return applyData(snap.data() || {});
+    }, (err) => { handleCloudError(err); return false; });
+  }
+  function scheduleCloudSave() {
+    if (isApplyingRemote) return;
+    syncState.rev++;
+    syncState.dirtyLocal = true;
+    syncState.failed = false;
+    syncState.lastFailCode = '';
+    persistSyncMeta();
+    if (syncState.conflictBlocked) {
+      /* 이미 덮어쓰기를 막은 상태 — 로컬 변경은 보관하고 [최신 데이터 불러오기] 전까지 올리지 않아요 */
+      try {
+        localStorage.setItem(SYNC_BACKUP_KEY, JSON.stringify({ at: Date.now(), reason: (syncState.lastConflict && syncState.lastConflict.reason) || '', state: snapshotLocalState() }));
+      } catch {}
+      setSyncStatus('error', 'write-blocked');
+      return;
+    }
+    if (!syncState.docRef) return; /* 아직 Firestore 연결 전 — 연결되면 스냅샷 처리에서 올려요 */
+    if (syncState.writeTimer) clearTimeout(syncState.writeTimer);
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) { setSyncStatus('offline'); return; }
+    setSyncStatus('saving');
+    syncState.writeTimer = setTimeout(() => {
+      syncState.writeTimer = null;
+      pushStateToCloud();
+    }, SYNC_DEBOUNCE_MS);
+  }
+  function noteLocalKeyChange(k) {
+    if (isApplyingRemote) return;
+    if (!isLyricsDataKey(k)) return;
+    scheduleCloudSave();
+  }
+  function allowShrinkOnceForExplicitAction() {
+    syncState.allowShrinkOnce = true;
+  }
+  function isUserTyping() {
+    try {
+      const a = document.activeElement;
+      if (!a || a === document.body) return false;
+      const tag = (a.tagName || '').toUpperCase();
+      if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+      if (tag === 'INPUT') {
+        const ty = (a.type || 'text').toLowerCase();
+        return !(ty === 'checkbox' || ty === 'radio' || ty === 'button' || ty === 'submit' || ty === 'range');
+      }
+      return !!a.isContentEditable;
+    } catch { return false; }
+  }
+  function doRemoteRender() {
+    try {
+      if (!elDetailView.classList.contains('hidden')) renderDetail();
+      else renderList();
+    } catch {}
+  }
+  function rerenderAfterRemote() {
+    if (isUserTyping()) {
+      syncState.pendingRemoteRender = true;
+      if (!syncState.blurBound) {
+        syncState.blurBound = true;
+        document.addEventListener('focusout', () => {
+          setTimeout(() => {
+            if (syncState.pendingRemoteRender && !isUserTyping()) {
+              syncState.pendingRemoteRender = false;
+              doRemoteRender();
+            }
+          }, 0);
+        });
+      }
+      return;
+    }
+    doRemoteRender();
+  }
+  function applyRemoteState(remoteState) {
+    const st = normalizeRemoteState(remoteState);
+    isApplyingRemote = true;
+    try {
+      for (const k of getAllKeys()) {
+        if (isLyricsDataKey(k)) safeRemove(k);
+      }
+      for (const f of SYNC_FIELDS) {
+        for (const id of Object.keys(st[f.field])) safeSet(f.key + id, st[f.field][id]);
+      }
+    } finally {
+      isApplyingRemote = false;
+    }
+    rerenderAfterRemote();
+  }
+  function markSynced(serverUpdatedAt) {
+    syncState.firstSnapshotSeen = true;
+    syncState.syncedOnce = true;
+    if (typeof serverUpdatedAt === 'number') syncState.lastSeenServerUpdatedAt = serverUpdatedAt;
+    syncState.conflictBlocked = false;
+    syncState.lastConflict = null;
+    syncState.failed = false;
+    syncState.lastFailCode = '';
+    persistSyncMeta();
+    hideSyncWarn();
+    setSyncStatus('synced');
+  }
+  /* 이 기기의 첫 연결: 기존 localStorage 데이터가 있으면 자연스럽게 올리거나 서버 데이터와 맞춰요 */
+  function handleFirstConnection(serverState, serverUpdatedAt) {
+    const localState = snapshotLocalState();
+    const localEmpty = isStateEmpty(localState);
+    const serverEmpty = isStateEmpty(serverState);
+    if (serverEmpty) {
+      if (localEmpty) { markSynced(serverUpdatedAt); return; }
+      /* 서버가 비어 있으면 이 기기의 기존 데이터를 그대로 올려요 */
+      syncState.lastSeenServerUpdatedAt = serverUpdatedAt;
+      syncState.dirtyLocal = true;
+      persistSyncMeta();
+      setSyncStatus('saving');
+      pushStateToCloud();
+      return;
+    }
+    if (localEmpty) {
+      applyRemoteState(serverState);
+      markSynced(serverUpdatedAt);
+      return;
+    }
+    if (statesEqual(localState, serverState)) { markSynced(serverUpdatedAt); return; }
+    /* 둘 다 데이터가 있음 → 서버 최신 상태를 기준으로 이 기기에만 있던 항목을 합쳐요 */
+    const merged = mergeStates(serverState, localState);
+    applyRemoteState(merged);
+    syncState.lastSeenServerUpdatedAt = serverUpdatedAt;
+    syncState.syncedOnce = true;
+    persistSyncMeta();
+    if (!statesEqual(merged, serverState)) {
+      syncState.dirtyLocal = true;
+      persistSyncMeta();
+      setSyncStatus('saving');
+      pushStateToCloud();
+    } else {
+      markSynced(serverUpdatedAt);
+    }
+  }
+  function onCloudSnapshot(snap) {
+    try {
+      if (!snap.exists) {
+        /* 서버 문서가 아직 없음 → 이 기기에 올릴 데이터가 있으면 최초 업로드, 없으면 기다려요 */
+        syncState.firstSnapshotSeen = true;
+        syncState.lastServerData = null;
+        const localState = snapshotLocalState();
+        if (isStateEmpty(localState)) {
+          syncState.lastSeenServerUpdatedAt = 0;
+          syncState.syncedOnce = true;
+          persistSyncMeta();
+          if (!syncState.writeTimer && syncState.status !== 'offline' && !syncState.conflictBlocked) setSyncStatus('synced');
+          return;
+        }
+        syncState.lastSeenServerUpdatedAt = 0;
+        syncState.dirtyLocal = true;
+        persistSyncMeta();
+        setSyncStatus('saving');
+        pushStateToCloud();
+        return;
+      }
+      const data = snap.data() || {};
+      const serverUpdatedAt = Number(data.updatedAt) || 0;
+      const serverState = normalizeRemoteState(data.state);
+      syncState.lastServerData = data;
+
+      if (data.clientId === SYNC_CLIENT_ID) {
+        /* 내가 보낸 변경이 서버에 반영됨 */
+        if (serverUpdatedAt > syncState.lastSeenServerUpdatedAt) {
+          syncState.lastSeenServerUpdatedAt = serverUpdatedAt;
+          persistSyncMeta();
+        }
+        syncState.firstSnapshotSeen = true;
+        syncState.syncedOnce = true;
+        if (!syncState.writeTimer && syncState.status !== 'offline' && syncState.status !== 'error') setSyncStatus('synced');
+        return;
+      }
+
+      if (!syncState.firstSnapshotSeen && !syncState.syncedOnce) {
+        syncState.firstSnapshotSeen = true;
+        handleFirstConnection(serverState, serverUpdatedAt);
+        return;
+      }
+      syncState.firstSnapshotSeen = true;
+
+      if (syncState.writeTimer) return; /* 업로드 대기 중인 로컬 변경 — 트랜잭션이 서버와 비교해 판단해요 */
+      if (syncState.dirtyLocal) {
+        if (syncState.failed && !isTransientCloudCode(syncState.lastFailCode)) {
+          setSyncStatus('error', syncState.lastFailCode || 'error');
+          return;
+        }
+        if (syncState.conflictBlocked) { setSyncStatus('error', 'write-blocked'); return; } /* 덮어쓰기를 막은 상태 — [최신 데이터 불러오기] 전까지 보류 */
+        setSyncStatus('saving');
+        pushStateToCloud();
+        return;
+      }
+      if (isStateEmpty(serverState)) {
+        syncState.lastSeenServerUpdatedAt = serverUpdatedAt;
+        syncState.syncedOnce = true;
+        persistSyncMeta();
+        if (syncState.status !== 'offline') setSyncStatus('synced');
+        return;
+      }
+      if (statesEqual(snapshotLocalState(), serverState)) {
+        syncState.lastSeenServerUpdatedAt = serverUpdatedAt;
+        syncState.syncedOnce = true;
+        persistSyncMeta();
+        if (syncState.status !== 'offline') setSyncStatus('synced');
+        return;
+      }
+      applyRemoteState(serverState);
+      syncState.lastSeenServerUpdatedAt = serverUpdatedAt;
+      syncState.syncedOnce = true;
+      syncState.conflictBlocked = false;
+      syncState.lastConflict = null;
+      persistSyncMeta();
+      hideSyncWarn();
+      setSyncStatus('synced');
+    } catch (e) {
+      /* 스냅샷 처리 중 예상치 못한 오류는 앱 화면을 막지 않아요 */
+    }
+  }
+  function attachCloudListener() {
+    if (typeof window === 'undefined' || !window.firebase || typeof firebase.initializeApp !== 'function' || !firebase.firestore) return false;
+    try {
+      if (syncState.unsub) { try { syncState.unsub(); } catch {} syncState.unsub = null; }
+      const db = firebase.firestore();
+      syncState.docRef = db.collection(SYNC_COLLECTION).doc(SYNC_DOC_ID);
+      syncState.unsub = syncState.docRef.onSnapshot(onCloudSnapshot, (err) => {
+        syncState.docRef = null; /* 다시 시도 타이머가 재연결 */
+        handleCloudError(err);
+      });
+      return true;
+    } catch (e) {
+      syncState.docRef = null;
+      handleCloudError(e);
+      return false;
+    }
+  }
+  let firebaseLoadingPromise = null;
+  function ensureFirebaseSdk() {
+    /* 오프라인에서 페이지를 열어 defer 스크립트가 실패했을 때, 연결된 뒤 한 번 더 불러와요 */
+    if (window.firebase && typeof firebase.initializeApp === 'function' && firebase.firestore) return Promise.resolve(true);
+    if (firebaseLoadingPromise) return firebaseLoadingPromise;
+    firebaseLoadingPromise = new Promise((resolve) => {
+      const urls = [
+        'https://www.gstatic.com/firebasejs/10.12.5/firebase-app-compat.js',
+        'https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore-compat.js'
+      ];
+      let left = urls.length;
+      let anyFailed = false;
+      const done = (ok) => {
+        if (!ok) anyFailed = true;
+        left--;
+        if (left === 0) resolve(!anyFailed && !!(window.firebase && firebase.firestore));
+      };
+      urls.forEach((u) => {
+        const s = document.createElement('script');
+        s.src = u;
+        s.async = false;
+        s.onload = () => done(true);
+        s.onerror = () => done(false);
+        document.head.appendChild(s);
+      });
+    }).then((ok) => { if (!ok) firebaseLoadingPromise = null; return ok; });
+    return firebaseLoadingPromise;
+  }
+  function startFirebaseIfReady() {
+    if (!window.firebase || typeof firebase.initializeApp !== 'function' || !firebase.firestore) return false;
+    try {
+      if (!firebase.apps || !firebase.apps.length) firebase.initializeApp(firebaseConfig);
+      attachCloudListener();
+      return true;
+    } catch (e) {
+      handleCloudError(e);
+      return false;
+    }
+  }
+  function tryStartSync() {
+    if (syncState.docRef) return true;
+    if (startFirebaseIfReady()) return true;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) { setSyncStatus('offline', 'sdk-unavailable'); return false; }
+    setSyncStatus('connecting', 'sdk-loading');
+    ensureFirebaseSdk().then((ok) => {
+      if (ok && startFirebaseIfReady()) {
+        if (syncState.dirtyLocal && !syncState.conflictBlocked && !syncState.failed) { setSyncStatus('saving'); pushStateToCloud(); }
+        else if (!syncState.conflictBlocked) setSyncStatus('connecting');
+      } else if (!syncState.conflictBlocked) {
+        setSyncStatus('offline', 'sdk-unavailable');
+      }
+    });
+    return false;
+  }
+  function initFirebaseSync() {
+    if (syncState.initialized) return;
+    syncState.initialized = true;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      /* 오프라인 → localStorage만으로 계속 동작. 온라인이 되면 SDK를 다시 불러와 시도해요 */
+      setSyncStatus('offline', 'sdk-unavailable');
+    } else if (!startFirebaseIfReady()) {
+      setSyncStatus('connecting', 'sdk-loading');
+      ensureFirebaseSdk().then((ok) => {
+        if (ok) startFirebaseIfReady();
+        else setSyncStatus('offline', 'sdk-unavailable');
+      });
+    }
+    window.addEventListener('offline', () => { setSyncStatus('offline'); });
+    window.addEventListener('online', () => {
+      if (syncState.conflictBlocked) { setSyncStatus('error', 'write-blocked'); tryStartSync(); return; }
+      if (syncState.status === 'offline' || syncState.status === 'connecting') setSyncStatus('connecting');
+      if (!syncState.docRef) { tryStartSync(); return; }
+      if (syncState.dirtyLocal && !syncState.failed) { setSyncStatus('saving'); pushStateToCloud(); }
+      else if (!syncState.failed) setSyncStatus('synced');
+    });
+    /* 리스너가 끊겼거나 오프라인 중 쌓인 변경이 있으면 15초마다 조용히 다시 시도 */
+    if (!syncState.retryTimer) {
+      syncState.retryTimer = setInterval(() => {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+        if (!syncState.docRef) { tryStartSync(); return; }
+        if (syncState.dirtyLocal && !syncState.conflictBlocked && !syncState.failed && !syncState.writeTimer) pushStateToCloud();
+      }, 15000);
+    }
+  }
+
+  if (elSyncWarn) {
+    elSyncWarn.addEventListener('click', (e) => {
+      const act = e.target && e.target.closest ? e.target.closest('[data-act]') : null;
+      if (!act) return;
+      const a = act.getAttribute('data-act');
+      if (a === 'sync-load-latest') syncReloadLatest();
+      else if (a === 'sync-warn-close') hideSyncWarn();
+    });
+  }
+  if (elSyncBadge) {
+    elSyncBadge.addEventListener('click', () => {
+      if (syncState.conflictBlocked && syncState.lastConflict && !syncState.warnText) {
+        showSyncWarn(syncState.lastConflict.msg || SYNC_CONFLICT_MSG, 'error', 'reload-latest');
+      }
+    });
+  }
+
+  window.__lyricsSync = {
+    state: syncState,
+    clientId: SYNC_CLIENT_ID,
+    snapshot: snapshotLocalState,
+    pushNow: pushStateToCloud,
+    reloadLatest: syncReloadLatest
+  };
+
+  refreshSyncBadges();
 
   function escapeHtml(str) {
     return String(str || '').replace(/[&<>"']/g, (c) => ({
@@ -2326,6 +3183,7 @@
         renderDetail();
       });
       document.getElementById('confirmDeleteBtn').addEventListener('click', () => {
+        allowShrinkOnceForExplicitAction(); /* 사용자가 직접 삭제 — 이번 저장 1회는 대량 감소 가드를 통과해요 */
         safeSet(KEY_PREFIX_DEL + song.id, '1');
         safeRemove(KEY_PREFIX_SONG + song.id);
         safeRemove(KEY_PREFIX_FAV + song.id);
@@ -2482,6 +3340,7 @@
     elCustomCatList.querySelectorAll('[data-del-cat]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const cid = btn.getAttribute('data-del-cat');
+        allowShrinkOnceForExplicitAction(); /* 사용자가 직접 삭제 — 이번 저장 1회는 대량 감소 가드를 통과해요 */
         safeRemove(KEY_PREFIX_CAT + cid);
         if (currentTab === cid) currentTab = 'carol';
         renderCustomCatList();
@@ -2521,6 +3380,10 @@
 
   // Initial render
   renderList();
+
+  // ☁️ Firebase CDN 스크립트(defer)가 끝난 뒤 DOMContentLoaded에서 동기화 시작 — 로드 실패해도 앱은 그대로 동작
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initFirebaseSync);
+  else initFirebaseSync();
 
   // PWA service worker (오프라인에서도 열리도록)
   if ('serviceWorker' in navigator && window.isSecureContext) {

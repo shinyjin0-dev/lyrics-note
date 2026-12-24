@@ -15,7 +15,7 @@
 - 카테고리(캐롤 · 동요·영어 · 팝송 + 직접 추가), 검색, 정렬, 즐겨찾기.
 - 노래 추가 · 수정 · 삭제, 가사 복사, 링크 복사.
 - 라이트/다크 모드 대응, 모바일(390px)·데스크톱 반응형.
-- 데이터는 브라우저에만 저장됩니다(서버 없음).
+- **기기 간 동기화(☁️)**: 노래 추가·수정·삭제, 찜, 유튜브 링크, 직접 추가한 카테고리 변경이 Firebase Firestore(`planners/lyrics-note-main`)로 실시간 동기화되어 폰·태블릿·PC에서 같은 가사 노트를 봅니다. 이 기기 저장(localStorage)이 항상 먼저이고 오프라인에서도 그대로 동작하며, 온라인일 때만 클라우드에 올립니다. 다른 기기에 더 최신 데이터가 있거나 노래가 갑자기 크게 줄어드는 변경이면 **덮어쓰지 않고** 배너로 알려 줍니다.
 
 ## 수록곡 (20곡)과 유튜브 임베드 검증
 
@@ -39,3 +39,4 @@
 
 - `index.html` — 앱 본체 (한 파일)
 - `manifest.json`, `sw.js`, `icon.svg`, `icon-192.png`, `icon-512.png`, `icon-maskable-512.png`, `apple-touch-icon.png` — PWA 설치·오프라인용
+- 기기 간 동기화 — Firebase Firestore(`seowoo-planner` 프로젝트, 문서 `planners/lyrics-note-main`, 공개 웹 설정)를 `index.html`에서 compat SDK로 직접 사용합니다. 별도 서버·로그인 없음.
