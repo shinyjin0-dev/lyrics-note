@@ -863,13 +863,13 @@
     text-overflow: ellipsis;
   }
 
-  /* ---------- Detail stack + sticky YouTube player ---------- */
+  /* ---------- Detail stack + bottom YouTube player ---------- */
   .detail-stack { display: flex; flex-direction: column; gap: 12px; }
 
   .player-dock {
-    position: sticky;
-    top: 8px;
-    z-index: 30;
+    margin-top: 4px;
+    scroll-margin-top: 12px;
+    scroll-margin-bottom: 16px;
     background: var(--card);
     border-radius: 18px;
     overflow: hidden;
@@ -1067,6 +1067,7 @@
   <!-- Detail View -->
   <main id="detailView" class="hidden">
     <div class="detail-stack">
+      <div id="detailContent"></div>
       <section class="player-dock" id="playerDock" aria-label="유튜브 플레이어">
         <div class="player-frame-box" id="playerFrameBox">
           <div class="player-frame-inner" id="playerFrameInner"></div>
@@ -1080,7 +1081,6 @@
           <div class="player-bar-title" id="playerBarTitle"></div>
         </div>
       </section>
-      <div id="detailContent"></div>
     </div>
   </main>
 
@@ -1978,7 +1978,7 @@
     });
   }
 
-  // ---------- 유튜브 플레이어 (상세 화면 상단 고정) ----------
+  // ---------- 유튜브 플레이어 (상세 화면 맨 아래 카드) ----------
   function stopPlayer() {
     activeVideoId = null;
     if (elPlayerFrameInner) elPlayerFrameInner.innerHTML = '';
@@ -2021,6 +2021,11 @@
       elPlayerOpenYt.removeAttribute('href');
       elPlayerOpenYt.classList.add('hidden');
     }
+  }
+
+  function scrollToPlayer() {
+    if (!elPlayerDock) return;
+    elPlayerDock.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
 
   elPlayerCollapseBtn.addEventListener('click', () => {
@@ -2088,7 +2093,7 @@
           </div>
         `).join('')
       : song.isCopyrighted
-        ? `<div class="copyright-note">저작권이 있는 인기 팝 캐롤이라 전체 가사는 기본으로 비워 뒀어요.<br>아래 <b>곡 수정</b> 버튼을 눌러 원하시는 영어 가사와 한글 번역을 직접 붙여 넣으실 수 있어요!<br>음악은 위의 <b>유튜브 영상</b>을 보면서 바로 따라 부를 수 있어요.</div>`
+        ? `<div class="copyright-note">저작권이 있는 인기 팝 캐롤이라 전체 가사는 기본으로 비워 뒀어요.<br>아래 <b>곡 수정</b> 버튼을 눌러 원하시는 영어 가사와 한글 번역을 직접 붙여 넣으실 수 있어요!<br>음악은 맨 아래 <b>유튜브 영상</b>을 보면서 바로 따라 부를 수 있어요.</div>`
         : `<div class="empty-state">아직 입력된 가사가 없어요. 아래 <b>곡 수정</b>에서 가사와 번역을 넣을 수 있어요.</div>`;
 
     elDetailContent.innerHTML = `
@@ -2147,7 +2152,7 @@
             <label for="linkInput">유튜브 영상 주소 붙여넣기</label>
             <input class="field-input" id="linkInput" type="url" value="${escapeHtml(getEffectiveUrl(song))}" placeholder="https://www.youtube.com/watch?v=...">
             <div class="field-hint">
-              ${isModifiedLink ? '직접 바꾼 영상 주소가 저장돼 있어요.' : '기본 추천 영상이 연결돼 있어요.'} youtube.com/watch · youtu.be · shorts · music.youtube.com 주소를 모두 인식해 위 플레이어에 바로 반영해요.
+              ${isModifiedLink ? '직접 바꾼 영상 주소가 저장돼 있어요.' : '기본 추천 영상이 연결돼 있어요.'} youtube.com/watch · youtu.be · shorts · music.youtube.com 주소를 모두 인식해 아래 플레이어에 바로 반영해요.
             </div>
             <div class="editor-actions">
               ${isModifiedLink && isDefaultSong ? `<button type="button" class="btn" id="resetLinkBtn">기본 영상으로</button>` : ''}
@@ -2214,7 +2219,7 @@
     if (scrollToPlayerBtn) {
       scrollToPlayerBtn.addEventListener('click', () => {
         if (playerCollapsed) { playerCollapsed = false; applyPlayerCollapse(); }
-        window.scrollTo({ top: 0, behavior: 'smooth' });
+        scrollToPlayer();
       });
     }
 
@@ -2258,6 +2263,7 @@
           showLinkEditor = false;
           showToast('기본 영상으로 되돌렸어요');
           renderDetail();
+          scrollToPlayer();
         });
       }
       document.getElementById('saveLinkBtn').addEventListener('click', () => {
@@ -2273,6 +2279,7 @@
         else if (parseYouTubeId(clean)) showToast('새 영상으로 바꿨어요');
         else showToast('링크를 저장했어요 (유튜브 주소가 아니면 여기서는 재생 안 돼요)');
         renderDetail();
+        if (clean && parseYouTubeId(clean)) scrollToPlayer();
       });
     }
 
